@@ -1,0 +1,112 @@
+name: release-mirror
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to mirror (re-runs are idempotent)"
+        required: true
+        default: ""
+
+# Mirrors a release from the forge to github.com: release object (name, body,
+# notes) plus every asset. Commits, branches and tags travel through the repo's
+# push mirror, images through publish-image -- releases need this extra hop
+# because GitHub has no way to pull them.
+#
+# Secret: GH_MIRROR_TOKEN -- GitHub PAT with "repo" scope (release + asset
+# write). Skipped while absent, so a fresh clone of this repo stays green.
+jobs:
+  mirror:
+    runs-on: docker-build
+    timeout-minutes: 15
+    env:
+      GH_MIRROR_ENABLED: ${{ secrets.GH_MIRROR_TOKEN != '' }}
+      GH_API: https://api.github.com
+      GH_UPLOAD: https://uploads.github.com
+      FJ_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+    steps:
+      - name: Mirror the release to GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+          FJ_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          NAME: ${{ github.event.release.name }}
+          BODY: ${{ github.event.release.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$GH_MIRROR_ENABLED" != "true" ]; then
+            echo "::notice::GH_MIRROR_TOKEN not set - skipping the GitHub release mirror"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request, urllib.error
+
+          tag = os.environ["TAG"]
+          gh = {"Authorization": "token " + os.environ["GH_TOKEN"],
+                "Accept": "application/vnd.github+json"}
+          fj = {"Authorization": "token " + os.environ["FJ_TOKEN"]}
+          gh_api, gh_up, fj_api = os.environ["GH_API"], os.environ["GH_UPLOAD"], os.environ["FJ_API"]
+
+
+          def call(url, headers, method="GET", data=None, ctype="application/json"):
+              h = dict(headers)
+              if data is not None:
+                  h["Content-Type"] = ctype
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=300) as r:
+                      body = r.read()
+                      return r.status, (json.loads(body) if body and "json" in r.headers.get("Content-Type", "") else body)
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()[:400]
+
+
+          # 1. Release object from the forge (name/body win over the event payload,
+          #    so a workflow_dispatch re-run re-syncs edits as well)
+          st, rel = call(f"{fj_api}/releases/tags/{tag}", fj)
+          if st != 200:
+              print(f"::error::forge release {tag} not readable: HTTP {st} {rel!r}")
+              raise SystemExit(1)
+          payload = {"tag_name": tag,
+                     "target_commitish": "main",
+                     "name": os.environ.get("NAME") or rel.get("name") or tag,
+                     "body": os.environ.get("BODY") or rel.get("body") or "",
+                     "draft": False,
+                     "prerelease": bool(rel.get("prerelease"))}
+
+          # 2. Create or update on GitHub
+          st, cur = call(f"{gh_api}/repos/{os.environ['REPO']}/releases/tags/{tag}", gh)
+          if st == 200:
+              st2, out = call(f"{gh_api}/repos/{os.environ['REPO']}/releases/{cur['id']}", gh,
+                              method="PATCH", data=json.dumps(payload).encode())
+              print(f"github release updated: HTTP {st2}")
+          else:
+              st2, out = call(f"{gh_api}/repos/{os.environ['REPO']}/releases", gh,
+                              method="POST", data=json.dumps(payload).encode())
+              print(f"github release created: HTTP {st2}")
+          if st2 not in (200, 201):
+              print(f"::error::github release failed: HTTP {st2} {out!r}")
+              raise SystemExit(1)
+          rel_id = out["id"]
+
+          # 3. Assets: download from the forge, upload to GitHub (replace an
+          #    existing asset of the same name so re-runs stay idempotent)
+          st, assets = call(f"{fj_api}/releases/{rel['id']}/assets", fj)
+          assets = assets if isinstance(assets, list) else []
+          st, existing = call(f"{gh_api}/repos/{os.environ['REPO']}/releases/{rel_id}/assets", gh)
+          by_name = {a["name"]: a["id"] for a in existing} if isinstance(existing, list) else {}
+          for a in assets:
+              name = a["name"]
+              if name in by_name:
+                  call(f"{gh_api}/repos/{os.environ['REPO']}/releases/assets/{by_name[name]}", gh, method="DELETE")
+              st, blob = call(a["browser_download_url"], fj)
+              if st != 200 or not isinstance(blob, (bytes, bytearray)):
+                  print(f"::warning::could not download asset {name} from the forge (HTTP {st})")
+                  continue
+              st, up = call(f"{gh_up}/repos/{os.environ['REPO']}/releases/{rel_id}/assets?name={name}", gh,
+                            method="POST", data=blob, ctype="application/octet-stream")
+              print(f"asset {name}: HTTP {st}" + ("" if st in (200, 201) else f" {up!r}"))
+          print(f"mirrored release {tag} with {len(assets)} asset(s) to github.com/{os.environ['REPO']}")
+          PY
