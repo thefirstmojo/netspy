@@ -25,27 +25,38 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build and test (release)
+        # The job container's $PWD does not exist on the host, so a
+        # -v "$PWD/..." bind mount resolves to an empty directory and cargo
+        # fails with "could not find Cargo.toml in /src". Stage the checkout in
+        # a temp dir and stream it into the build as the build context instead
+        # (the Dockerfile has to travel inside that context -- docker cannot
+        # read the Dockerfile and the context from stdin at the same time).
         run: |
-          docker run --rm \
-            -v "$PWD/desktop/netspy-tray:/src" \
-            -v netspy-cargo-registry:/usr/local/cargo/registry \
-            -w /src \
-            rust:1-bookworm bash -c '
-              set -e
-              apt-get -qq update
-              apt-get -qq install -y libdbus-1-dev pkg-config >/dev/null
-              cargo build --release --locked
-              cargo test --release --locked
-              cargo build --release --locked
-            '
+          set -euo pipefail
+          td="$(mktemp -d)"
+          cp -a desktop/netspy-tray/. "$td"/
+          rm -rf "$td/target"
+          cat > "$td/Dockerfile" <<'DOCKERFILE'
+          FROM rust:1-bookworm
+          RUN apt-get -qq update && apt-get -qq install -y libdbus-1-dev pkg-config >/dev/null
+          WORKDIR /src
+          COPY . /src
+          RUN cargo build --release --locked && cargo test --release --locked
+          DOCKERFILE
+          tar -cf - -C "$td" . | docker build -q -t netspy-tray:ci -
+          rm -rf "$td"
 
       - name: Collect binary
+        # docker cp out of a created container -- no host path involved.
         run: |
+          set -euo pipefail
           mkdir -p out
-          cp desktop/netspy-tray/target/release/netspy-tray out/netspy-tray-linux-x86_64
+          cid="$(docker create netspy-tray:ci)"
+          docker cp "$cid:/src/target/release/netspy-tray" out/netspy-tray-linux-x86_64
+          docker rm -f "$cid" >/dev/null
           chmod 755 out/netspy-tray-linux-x86_64
           ls -lh out/
-          sha256sum out/netspy-tray-linux-x86_64 > out/SHA256SUMS
+          ( cd out && sha256sum netspy-tray-linux-x86_64 > SHA256SUMS && cat SHA256SUMS )
 
       - uses: actions/upload-artifact@v3
         with:
