@@ -10,8 +10,8 @@ on:
         default: false
 
 # One-off / re-runnable backfill: mirrors EVERY working tag from GHCR to the
-# Docker Hub mirror, so both registries carry an identical tag set with
-# identical digests. The tag list is read live from GHCR -- nothing hardcoded,
+# forge's own registry and to the Docker Hub mirror, so all three carry an
+# identical tag set with identical digests. The tag list is read live from GHCR -- nothing hardcoded,
 # so re-running is always safe and idempotent.
 #
 # Tags that are already broken in GHCR (manifest index whose child manifests
@@ -34,15 +34,23 @@ jobs:
       # FORGE_PKG_TOKEN, scope write:package). Skipped while absent.
       FORGEJO_REGISTRY: 192.168.2.101:3010
       FORGEJO_PKG_ENABLED: ${{ secrets.FORGE_PKG_TOKEN != '' }}
+      # Docker Hub is optional: without the secrets the run still backfills the
+      # forge registry instead of failing at the login step.
+      DH_ENABLED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
-      - name: Require Docker Hub credentials
-        # This workflow is pointless without the mirror credentials -- fail
-        # with a clear message instead of a confusing login error.
+      - name: Report which targets are configured
         env:
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          if [ -z "$DH_TOKEN" ]; then
-            echo "::error::DOCKERHUB_TOKEN / DOCKERHUB_USERNAME are not set (repo Settings -> Actions -> Secrets)"
+          echo "docker hub: $DH_ENABLED | forge registry: $FORGEJO_PKG_ENABLED"
+          if [ "$DH_ENABLED" != "true" ]; then
+            echo "::notice::DOCKERHUB_TOKEN / DOCKERHUB_USERNAME not set - Docker Hub steps are skipped"
+          fi
+          if [ "$FORGEJO_PKG_ENABLED" != "true" ]; then
+            echo "::notice::FORGE_PKG_TOKEN not set - forge registry steps are skipped"
+          fi
+          if [ "$DH_ENABLED" != "true" ] && [ "$FORGEJO_PKG_ENABLED" != "true" ]; then
+            echo "::error::no mirror target configured - nothing to do"
             exit 1
           fi
 
@@ -57,6 +65,7 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Login to Docker Hub
+        if: env.DH_ENABLED == 'true'
         uses: docker/login-action@v3
         with:
           registry: docker.io
@@ -107,7 +116,7 @@ jobs:
           PY
 
       - name: Mirror every working tag to Docker Hub
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ inputs.dry_run == false && env.DH_ENABLED == 'true' }}
         run: |
           n=0; failed=0
           while read -r tag; do
@@ -206,8 +215,8 @@ jobs:
           print("1:1 verified: every GHCR tag exists in the forge registry with the same digest")
           PY
 
-      - name: Verify 1:1 (tag set + digest per tag)
-        if: ${{ inputs.dry_run == false }}
+      - name: Verify 1:1 against Docker Hub (tag set + digest per tag)
+        if: ${{ inputs.dry_run == false && env.DH_ENABLED == 'true' }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
