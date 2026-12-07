@@ -79,7 +79,7 @@ Real-time monitoring of your servers in one dashboard: **per-interface, per-proc
 - **Tray menu:** status + last push, CPU/RAM, rx/tx, per-process counters, **permission check** ("are all rights there to send system data") with a fix hint per missing right, **help / troubleshooting**, **Push now**, **restart agent**, **autostart on login**, open dashboard, open config, quit
 - **`--check`** prints all 7 checks (host, process table, storage, network per process, disk I/O per process, token, Docker socket) and exits non-zero if something is missing
 - Root-only counters (`/proc/<pid>/io` and socket owners of other users) are unlocked once with `sudo setcap cap_sys_ptrace,cap_dac_read_search+ep ~/.local/bin/netspy-tray`
-- Build in CI: `.forgejo/workflows/desktop-tray.yml` → artifact `netspy-tray-linux-x86_64` + `SHA256SUMS`. Details: [`desktop/netspy-tray/README.md`](desktop/netspy-tray/README.md)
+- Build in CI: `.forgejo/workflows/desktop-tray.yml` → artifact `netspy-tray-linux-x86_64` + `SHA256SUMS`, attached to every release. Details: [`desktop/netspy-tray/README.md`](desktop/netspy-tray/README.md)
 
 ![Disk I/O tab](docs/screenshots/disk-tab.png)
 
@@ -131,8 +131,9 @@ into the log.
 |---|---|
 | **Install on Unraid** | It's in the **Unraid Community App Store**: **Apps → NetSpy → Install**. Set `SERVERS` (e.g. `Main=local`) and `AGENT_TOKEN`; everything else has sensible defaults. |
 | **Add an agent** (TrueNAS/Debian/…) | Copy `docker-compose.yml` to that host → set `ROLE: agent`, `SERVERS: ""`, `UPLINK` (e.g. `eth0`), same `AGENT_TOKEN`. On **TrueNAS** also uncomment `security_opt: [apparmor:unconfined]` (minimal relaxation, no `privileged`). Deploy via Portainer stack or `docker compose up -d`. |
-| **Monitor a Linux desktop/laptop** (no container) | Download the tray binary from the CI artifact (`desktop-tray` workflow) or build it with `cargo build --release` in `desktop/netspy-tray/` → put it in `~/.local/bin`, start it once, add `Name-of-that-host=push` to `SERVERS`. Full guide: [`desktop/netspy-tray/README.md`](desktop/netspy-tray/README.md) |
+| **Monitor a Linux desktop/laptop** (no container) | Take the binary from the [release assets](https://github.com/thefirstmojo/netspy/releases) (`netspy-tray-linux-x86_64` + `SHA256SUMS`) or build it with `cargo build --release` in `desktop/netspy-tray/` → put it in `~/.local/bin`, `sudo setcap cap_sys_ptrace,cap_dac_read_search+ep` it, start it once, add `Name-of-that-host=push` to `SERVERS`. Full guide: [`desktop/netspy-tray/README.md`](desktop/netspy-tray/README.md) |
 | **Prefer Docker Hub?** | The image is mirrored to `docker.io/thefirstmojo/netspy` — same manifest as GHCR (`vX.Y`, `beta`, `latest`). Pull from either registry. |
+| **Prefer the forge's own registry?** | Every tag also lands in `FORGE_HOST:3010/thefirstmojo/netspy` (the Forgejo instance that hosts this repo) with an identical digest, so the image stays pullable without GitHub. Plain HTTP in the LAN: add it to the daemon's `insecure-registries`. |
 
 All settings stay editable later under **Docker → NetSpy → edit**. Pin the image tag (`ghcr.io/thefirstmojo/netspy:vX.Y`) for deterministic updates; with `:latest` tick "Pull latest image" when updating.
 
