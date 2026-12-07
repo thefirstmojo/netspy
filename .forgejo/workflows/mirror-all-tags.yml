@@ -30,6 +30,10 @@ jobs:
     env:
       REPO_SLUG: ${{ github.repository }}
       DH_REPO: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/netspy
+      # Second target: the forge's own registry (secrets FORGE_PKG_USER /
+      # FORGE_PKG_TOKEN, scope write:package). Skipped while absent.
+      FORGEJO_REGISTRY: 192.168.2.101:3010
+      FORGEJO_PKG_ENABLED: ${{ secrets.FORGE_PKG_TOKEN != '' }}
     steps:
       - name: Require Docker Hub credentials
         # This workflow is pointless without the mirror credentials -- fail
@@ -115,6 +119,92 @@ jobs:
             fi
           done < tags.txt
           echo "mirrored: $n | failed: $failed"
+
+      - name: Mirror every working tag to the Forgejo registry
+        if: ${{ inputs.dry_run == false }}
+        env:
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
+          SRC_USER: ${{ secrets.GHCR_USER }}
+          SRC_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        # skopeo, not imagetools: the forge registry is plain HTTP in the LAN and
+        # buildx would require it in the daemon's insecure-registries (which
+        # means restarting the host daemon and every container).
+        run: |
+          if [ "$FORGEJO_PKG_ENABLED" != "true" ]; then
+            echo "::notice::FORGE_PKG_TOKEN not set - skipping the Forgejo registry"
+            exit 0
+          fi
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo) >/dev/null
+          fi
+          echo "$FJ_TOKEN" | skopeo login --username "$FJ_USER" --password-stdin \
+            --tls-verify=false "$FORGEJO_REGISTRY"
+          n=0; failed=0
+          while read -r tag; do
+            [ -z "$tag" ] && continue
+            if skopeo copy --all --retry-times 3 \
+                 --src-creds "$SRC_USER:$SRC_TOKEN" --dest-tls-verify=false \
+                 "docker://ghcr.io/$REPO_SLUG:$tag" \
+                 "docker://$FORGEJO_REGISTRY/$REPO_SLUG:$tag"; then
+              n=$((n + 1)); echo "forge mirrored ($n): $tag"
+            else
+              failed=$((failed + 1)); echo "::warning::forge mirror failed for $tag"; echo "$tag" >> forge-failed.txt
+            fi
+          done < tags.txt
+          echo "forge mirrored: $n | failed: $failed"
+          [ "$failed" -eq 0 ] || echo "::warning::see forge-failed.txt"
+
+      - name: Verify the Forgejo registry is 1:1
+        if: ${{ inputs.dry_run == false }}
+        env:
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
+        run: |
+          if [ "$FORGEJO_PKG_ENABLED" != "true" ]; then
+            echo "::notice::FORGE_PKG_TOKEN not set - nothing to verify"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          repo, reg = os.environ["REPO_SLUG"], os.environ["FORGEJO_REGISTRY"]
+          accept = ("application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json,"
+                    "application/vnd.docker.distribution.manifest.list.v2+json")
+          basic = base64.b64encode(f'{os.environ["FJ_USER"]}:{os.environ["FJ_TOKEN"]}'.encode()).decode()
+
+          def token(scope):
+              return json.load(urllib.request.urlopen(urllib.request.Request(
+                  f"http://{reg}/v2/token?service=container_registry&scope=repository:{repo}:{scope}",
+                  headers={"Authorization": "Basic " + basic}), timeout=30))["token"]
+
+          def digest(kind, tag, bt):
+              url = (f"https://ghcr.io/v2/{repo}/manifests/{tag}" if kind == "ghcr"
+                     else f"http://{reg}/v2/{repo}/manifests/{tag}")
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(url,
+                      headers={"Authorization": "Bearer " + bt, "Accept": accept}), timeout=30)
+                  return r.headers.get("Docker-Content-Digest")
+              except urllib.error.HTTPError as e:
+                  return None if e.code == 404 else f"HTTP {e.code}"
+
+          gh_token = json.load(urllib.request.urlopen(
+              f"https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io", timeout=30))["token"]
+          fj_token = token("pull")
+          tags = [t.strip() for t in open("tags.txt") if t.strip()]
+          missing, mismatch = [], []
+          for t in tags:
+              a, b = digest("ghcr", t, gh_token), digest("forgejo", t, fj_token)
+              if b is None:
+                  missing.append(t)
+              elif a != b:
+                  mismatch.append(t)
+          print(f"checked: {len(tags)} | missing in the forge registry: {len(missing)} {missing[:8]} | digest mismatches: {len(mismatch)} {mismatch[:8]}")
+          if missing or mismatch:
+              print("::error::the forge registry is NOT 1:1 with GHCR")
+              raise SystemExit(1)
+          print("1:1 verified: every GHCR tag exists in the forge registry with the same digest")
+          PY
 
       - name: Verify 1:1 (tag set + digest per tag)
         if: ${{ inputs.dry_run == false }}

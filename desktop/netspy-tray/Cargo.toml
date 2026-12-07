@@ -1,0 +1,24 @@
+[package]
+name = "netspy-tray"
+version = "0.7.49"
+edition = "2021"
+description = "NetSpy desktop agent - lives in the tray, pushes host metrics to a NetSpy dashboard"
+license = "MIT"
+repository = "https://git.thefirstmojo.de/thefirstmojo/netspy"
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"
+
+# Tray (StatusNotifierItem over D-Bus - no GTK, works on Cinnamon/Mint)
+ksni = "0.2"
+
+# HTTP push: blocking, no async runtime, rustls so https keeps working
+ureq = { version = "2", features = ["json", "tls"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

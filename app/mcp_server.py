@@ -153,7 +153,12 @@ def tool_agent_health(monitor, args: dict) -> dict:
             "poll_latency_ms": _int(lat[-1][1]) if lat else None,
             "error": monitor.errors.get(name, ""),
         }
-        if snap.get("version") and snap.get("version") != VERSION:
+        # Ein Push-Host (Tray-Client auf einem Desktop) hat keine
+        # Container-Version - der Vergleich mit dem Web-Image waere Unsinn.
+        if snap.get("push"):
+            row["client"] = snap.get("client") or "push client"
+            row["permissions"] = snap.get("permissions") or []
+        elif snap.get("version") and snap.get("version") != VERSION:
             row["version_mismatch"] = f"agent {snap.get('version')} != web {VERSION} - update the agent container"
         rows.append(row)
     return {"hosts": rows}

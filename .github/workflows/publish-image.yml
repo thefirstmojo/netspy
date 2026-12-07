@@ -18,6 +18,12 @@ jobs:
     # to enable it.
     env:
       DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      # Manual fallback only: .forgejo/workflows/publish-image.yml is the source
+      # of truth and mirrors every tag into the forge registry. Add
+      # FORGE_PKG_USER / FORGE_PKG_TOKEN here as well if a fallback build must
+      # land in that registry too (LAN reachability required).
+      FORGEJO_REGISTRY: 192.168.2.101:3010
+      FORGEJO_PKG_ENABLED: ${{ secrets.FORGE_PKG_TOKEN != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -111,6 +117,26 @@ jobs:
             --tag docker.io/${{ secrets.DOCKERHUB_USERNAME }}/netspy:beta \
             --tag docker.io/${{ secrets.DOCKERHUB_USERNAME }}/netspy:${{ steps.ver.outputs.tag }} \
             ghcr.io/${{ github.repository }}:${{ steps.ver.outputs.tag }}
+
+      - name: Mirror to the forge registry
+        if: env.FORGEJO_PKG_ENABLED == 'true'
+        env:
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
+          VERSION_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo) >/dev/null
+          fi
+          echo "$FJ_TOKEN" | skopeo login --username "$FJ_USER" --password-stdin \
+            --tls-verify=false "$FORGEJO_REGISTRY"
+          for tag in beta "$VERSION_TAG"; do
+            skopeo copy --all --retry-times 3 --dest-tls-verify=false \
+              "docker://ghcr.io/${{ github.repository }}:$tag" \
+              "docker://$FORGEJO_REGISTRY/${{ github.repository }}:$tag"
+            echo "copied $tag -> $FORGEJO_REGISTRY/${{ github.repository }}:$tag"
+          done
 
       - name: Verify mirror is publicly pullable
         if: env.DOCKERHUB_ENABLED == 'true'

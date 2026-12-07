@@ -1,0 +1,54 @@
+name: desktop-tray
+
+on:
+  push:
+    tags: ["v*"]
+    paths:
+      - "desktop/netspy-tray/**"
+      - ".forgejo/workflows/desktop-tray.yml"
+  workflow_dispatch:
+
+# Builds the Rust tray client on the local Forgejo runner and keeps the binary
+# as a workflow artifact, so a desktop can download it without a Rust toolchain.
+#
+# The runner label "docker-build" (catthehacker/ubuntu act image) has docker CLI
+# access via container.docker_host: automount - the Rust toolchain is used
+# through the official rust image instead of being installed into the job.
+#
+# Linux runtime: the binary links libdbus-1 (StatusNotifierItem over D-Bus).
+# libdbus-1-dev + pkg-config are build dependencies only.
+jobs:
+  build:
+    runs-on: docker-build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test (release)
+        run: |
+          docker run --rm \
+            -v "$PWD/desktop/netspy-tray:/src" \
+            -v netspy-cargo-registry:/usr/local/cargo/registry \
+            -w /src \
+            rust:1-bookworm bash -c '
+              set -e
+              apt-get -qq update
+              apt-get -qq install -y libdbus-1-dev pkg-config >/dev/null
+              cargo build --release --locked
+              cargo test --release --locked
+              cargo build --release --locked
+            '
+
+      - name: Collect binary
+        run: |
+          mkdir -p out
+          cp desktop/netspy-tray/target/release/netspy-tray out/netspy-tray-linux-x86_64
+          chmod 755 out/netspy-tray-linux-x86_64
+          ls -lh out/
+          sha256sum out/netspy-tray-linux-x86_64 > out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v3
+        with:
+          name: netspy-tray-linux-x86_64
+          path: out/
+          retention-days: 90

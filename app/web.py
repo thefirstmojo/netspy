@@ -21,6 +21,7 @@ shows a hint when the directory is not writable.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -201,6 +202,72 @@ def save_servers(servers: list, config_dir: str) -> str:
     return path
 
 
+# Push-Hosts (Tray-Agent auf einem Desktop) melden sich selbst; ist der letzte
+# Schub aelter, gilt der Host als offline. 5 s = vier verpasste Intervalle.
+PUSH_TTL = 5.0
+PUSH_URL = "push"
+
+
+def push_snapshot(payload: dict) -> dict:
+    """Normalise a client push into the shape an agent snapshot has.
+
+    Dashboard, history and the MCP tools all read the same keys, so a push has
+    to look like an agent answer. Missing parts get the empty defaults of the
+    offline snapshot: a client that cannot read a value sends no value and can
+    never break the page. `ts` is server time - a client with a wrong clock must
+    not be able to bend the history.
+    """
+    def num(v) -> float:
+        try:
+            return float(v or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def lst(v) -> list:
+        return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+    def dct(v) -> dict:
+        return v if isinstance(v, dict) else {}
+
+    system, totals = dct(payload.get("system")), dct(payload.get("totals"))
+    rest, docker = dct(payload.get("rest")), dct(payload.get("docker"))
+    return {
+        "version": str(payload.get("version") or ""),
+        "client": str(payload.get("client") or "netspy-tray"),
+        "hostname": str(payload.get("hostname") or ""),
+        "ts": time.time(),
+        "push": True,
+        "totals": {"rx": num(totals.get("rx")), "tx": num(totals.get("tx"))},
+        "rest": {"rx": num(rest.get("rx")), "tx": num(rest.get("tx"))},
+        "interfaces": lst(payload.get("interfaces")),
+        "processes": lst(payload.get("processes")),
+        "containers": lst(payload.get("containers")),
+        "disk": lst(payload.get("disk")),
+        "storage": lst(payload.get("storage")),
+        "storage_host": bool(payload.get("storage_host")),
+        "system": {
+            "cpu": num(system.get("cpu")),
+            "cpu10": num(system.get("cpu10")),
+            "mem_total": int(num(system.get("mem_total"))),
+            "mem_used": int(num(system.get("mem_used"))),
+            "procs": lst(system.get("procs")),
+        },
+        "ss_error": str(payload.get("ss_error") or ""),
+        "ss_ok": bool(payload.get("ss_ok")),
+        "pid1": str(payload.get("pid1") or ""),
+        "proc_count": int(num(payload.get("proc_count"))),
+        "docker": {
+            "socket": bool(docker.get("socket")),
+            "containers": int(num(docker.get("containers"))),
+            "macs": 0,
+            "fdb": 0,
+            "veths_mapped": int(num(docker.get("veths_mapped"))),
+        },
+        # Was der Client lesen durfte (Rechte-Check) - landet im Dashboard-Status
+        "permissions": lst(payload.get("permissions")),
+    }
+
+
 class Monitor:
     """Pollt alle Server (1/s), haelt History + letzte Snapshots."""
 
@@ -226,6 +293,8 @@ class Monitor:
         self.mem_history: dict = {}    # server -> deque[(ts, mem_used, mem_total)]
         self.cpu_history: dict = {}    # server -> deque[(ts, cpu, cpu10)]
         self.snaps: dict = {}
+        # Push-Hosts: name -> (monotonic, snapshot) — zuletzt angenommenes Paket
+        self.pushed: dict = {}
         self.online: dict = {}
         self.errors: dict = {}
         self.sampler: Sampler | None = None
@@ -275,6 +344,7 @@ class Monitor:
                 self.mem_history.pop(name, None)
                 self.cpu_history.pop(name, None)
                 self.snaps.pop(name, None)
+                self.pushed.pop(name, None)
                 self.online.pop(name, None)
                 self.errors.pop(name, None)
             self.servers = servers
@@ -289,7 +359,18 @@ class Monitor:
         (name, snap, err, latency_ms)."""
         t0 = time.monotonic()
         try:
-            if s["url"] is None:
+            if (s.get("url") or "") == PUSH_URL:
+                # Kein Poll: der Tray-Agent schiebt selbst. Ein beendeter
+                # Client verschwindet dadurch nach PUSH_TTL aus "online",
+                # statt mit alten Werten weiterzulaufen.
+                got = self.pushed.get(s["name"])
+                if got is None:
+                    raise RuntimeError("waiting for the first push from the client")
+                age = time.monotonic() - got[0]
+                if age > PUSH_TTL:
+                    raise RuntimeError(f"no push for {int(age)}s - is the tray agent running?")
+                return s["name"], got[1], None, (time.monotonic() - t0) * 1000.0
+            if s.get("url") is None:
                 snap = self.sampler.snapshot() if self.sampler else None
             else:
                 snap = self._fetch(s["url"])
@@ -968,6 +1049,53 @@ class WebHandler(BaseHTTPRequestHandler):
                 return
             self._send_bytes(400, b'{"error":"unknown action"}', "application/json")
             return
+        if path == "/api/ingest":
+            mon = self.server.monitor
+            # Ohne Token waere der Endpunkt eine offene Einladung: jeder im LAN
+            # koennte einen Host mit erfundenen Werten einspeisen.
+            if not mon.token:
+                self._send_bytes(401, json.dumps({
+                    "error": "push ingest disabled",
+                    "hint": "set AGENT_TOKEN on the NetSpy web container - "
+                            "without a token a push cannot be trusted",
+                }).encode(), "application/json")
+                return
+            given = (self.headers.get("X-Agent-Token") or "").strip()
+            if not hmac.compare_digest(given, mon.token):
+                self._send_bytes(401, json.dumps({
+                    "error": "invalid agent token (header X-Agent-Token)",
+                }).encode(), "application/json")
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 2_000_000:
+                    raise ValueError("payload too large")
+                payload = json.loads(self.rfile.read(length).decode() or "{}")
+            except (ValueError, OSError) as e:
+                self._send_bytes(400, json.dumps(
+                    {"error": f"invalid body: {e}"}).encode(), "application/json")
+                return
+            if not isinstance(payload, dict):
+                self._send_bytes(400, b'{"error":"payload must be an object"}',
+                                 "application/json")
+                return
+            name = str(payload.get("hostname") or "").strip()
+            if not name:
+                self._send_bytes(400, b'{"error":"hostname required"}',
+                                 "application/json")
+                return
+            snap = push_snapshot(payload)
+            with mon.lock:
+                mon.pushed[name] = (time.monotonic(), snap)
+            known = any(s["name"] == name for s in mon.servers)
+            body = {"ok": True, "host": name, "registered": known,
+                    "received": snap["ts"]}
+            if not known:
+                body["hint"] = (f'add "{name}=push" to the server list '
+                                f"(Settings tab or servers.yaml) so the host "
+                                f"shows up in the dashboard")
+            self._send_bytes(200, json.dumps(body).encode(), "application/json")
+            return
         if path == "/api/settings":
             mon = self.server.monitor
             try:
@@ -1213,7 +1341,6 @@ class TerminalManager:
         """Prueft die Terminal-Zugangsdaten gegen die env-Variablen."""
         if not self.enabled():
             return False
-        import hmac
         return (hmac.compare_digest(user or "", self.ttyd_user)
                 and hmac.compare_digest(pw or "", self.ttyd_pass))
 

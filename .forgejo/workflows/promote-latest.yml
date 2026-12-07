@@ -17,12 +17,18 @@ on:
 # Runs on the local Forgejo runner (label docker-build). GHCR auth uses
 # secrets.GHCR_TOKEN/GHCR_USER (GitHub PAT, write:packages) -- the internal
 # Forgejo token cannot push to GitHub.
+#
+# The forge's own registry gets the same :latest (secrets FORGE_PKG_USER /
+# FORGE_PKG_TOKEN, scope write:package). Optional: the step is skipped while
+# those secrets are absent.
 jobs:
   promote:
     runs-on: docker-build
     timeout-minutes: 30
     env:
       DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      FORGEJO_REGISTRY: 192.168.2.101:3010
+      FORGEJO_PKG_ENABLED: ${{ secrets.FORGE_PKG_TOKEN != '' }}
     steps:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -52,11 +58,39 @@ jobs:
             ghcr.io/${{ github.repository }}:${{ inputs.version }}
           echo "promoted ${{ inputs.version }} to: ${tags[*]}"
 
+      - name: Mirror the promoted tag to the Forgejo registry
+        if: env.FORGEJO_PKG_ENABLED == 'true'
+        env:
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
+          SRC_USER: ${{ secrets.GHCR_USER }}
+          SRC_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        # skopeo instead of imagetools: the forge speaks plain HTTP in the LAN
+        # and buildx would need it in the daemon's insecure-registries (host
+        # daemon restart). skopeo carries the identical manifest.
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo) >/dev/null
+          fi
+          echo "$FJ_TOKEN" | skopeo login --username "$FJ_USER" --password-stdin \
+            --tls-verify=false "$FORGEJO_REGISTRY"
+          for tag in "${{ inputs.version }}" latest; do
+            skopeo copy --all --retry-times 3 \
+              --src-creds "$SRC_USER:$SRC_TOKEN" \
+              --dest-tls-verify=false \
+              "docker://ghcr.io/${{ github.repository }}:${{ inputs.version }}" \
+              "docker://$FORGEJO_REGISTRY/${{ github.repository }}:$tag"
+            echo "copied ${{ inputs.version }} -> $FORGEJO_REGISTRY/${{ github.repository }}:$tag"
+          done
+
       - name: Verify :latest
         # Hard gate: the anonymous path a host uses. Fails if a promoted
-        # :latest is not publicly pullable in either registry.
+        # :latest is not publicly pullable in any registry.
         env:
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
@@ -66,9 +100,19 @@ jobs:
               u = os.environ["DH_USER"]
               targets.append(("docker.io", f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{u}/netspy:pull",
                               f"https://registry-1.docker.io/v2/{u}/netspy/manifests/latest"))
+          reg = os.environ.get("FORGEJO_REGISTRY")
+          if os.environ.get("FORGEJO_PKG_ENABLED") == "true" and reg:
+              import base64
+              basic = base64.b64encode(f'{os.environ["FJ_USER"]}:{os.environ["FJ_TOKEN"]}'.encode()).decode()
+              targets.append(("forgejo",
+                              f"http://{reg}/v2/token?service=container_registry&scope=repository:%s:pull" % os.environ["GITHUB_REPOSITORY"],
+                              "http://%s/v2/%s/manifests/latest" % (reg, os.environ["GITHUB_REPOSITORY"]),
+                              {"Authorization": "Basic " + basic}))
           digests, ok = {}, True
-          for name, tokurl, man in targets:
-              tok = json.load(urllib.request.urlopen(tokurl, timeout=30))["token"]
+          # each target: name, token url, manifest url, extra token headers
+          for name, tokurl, man, *rest in targets:
+              hdr = rest[0] if rest else {}
+              tok = json.load(urllib.request.urlopen(urllib.request.Request(tokurl, headers=hdr), timeout=30))["token"]
               try:
                   r = urllib.request.urlopen(urllib.request.Request(man,
                       headers={"Authorization": "Bearer " + tok,
@@ -78,7 +122,7 @@ jobs:
               except urllib.error.HTTPError as e:
                   print(f"::error::{name}:latest HTTP {e.code}")
                   ok = False
-          if len(digests) == 2 and len(set(digests.values())) != 1:
+          if len(digests) >= 2 and len(set(digests.values())) != 1:
               print("::error::registries disagree on :latest digest")
               ok = False
           raise SystemExit(0 if ok else 1)

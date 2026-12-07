@@ -21,6 +21,9 @@ on:
 # Required repo secrets (Settings -> Actions -> Secrets):
 #   GHCR_USER, GHCR_TOKEN                  -> always
 #   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN    -> optional, enables the mirror
+#   FORGE_PKG_USER, FORGE_PKG_TOKEN    -> optional, enables the copy into
+#                                             the forge registry (package scope
+#                                             write:package). Skip while absent.
 jobs:
   build-and-push:
     runs-on: docker-build
@@ -30,6 +33,11 @@ jobs:
     # enable it.
     env:
       DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      # Second registry that has to carry every tag: the forge's own package
+      # registry. GitHub mirrors out to github.com (GHCR), Forgejo keeps its
+      # own copy so the image stays reachable when GitHub is unavailable.
+      FORGEJO_REGISTRY: 192.168.2.101:3010
+      FORGEJO_PKG_ENABLED: ${{ secrets.FORGE_PKG_TOKEN != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -130,6 +138,68 @@ jobs:
             --tag docker.io/${{ secrets.DOCKERHUB_USERNAME }}/netspy:beta \
             --tag docker.io/${{ secrets.DOCKERHUB_USERNAME }}/netspy:${{ steps.ver.outputs.tag }} \
             ghcr.io/${{ github.repository }}:${{ steps.ver.outputs.tag }}
+
+      # ---- Forgejo registry mirror (same manifest, no second build) --------
+      # Why: the repo lives on the forge, so the image has to exist there too.
+      # GitHub is a push mirror; if it disappears the package must still be
+      # pullable. skopeo copies manifest + layers straight from GHCR, so the
+      # forge gets the identical digest instead of a second build.
+      # --dest-tls-verify=false: the forge speaks plain HTTP in the LAN, and
+      # adding it to insecure-registries would mean restarting the host daemon
+      # (all containers) -- skopeo talks to the registry itself, no daemon.
+      - name: Mirror to the Forgejo registry
+        if: env.FORGEJO_PKG_ENABLED == 'true'
+        env:
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
+          VERSION_TAG: ${{ steps.ver.outputs.tag }}
+          SRC_USER: ${{ secrets.GHCR_USER }}
+          SRC_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            (sudo apt-get update -qq && sudo apt-get install -y -qq skopeo) >/dev/null
+          fi
+          echo "$FJ_TOKEN" | skopeo login --username "$FJ_USER" --password-stdin \
+            --tls-verify=false "$FORGEJO_REGISTRY"
+          for tag in beta "$VERSION_TAG"; do
+            skopeo copy --all --retry-times 3 \
+              --src-creds "$SRC_USER:$SRC_TOKEN" \
+              --dest-tls-verify=false \
+              "docker://ghcr.io/${{ github.repository }}:$tag" \
+              "docker://$FORGEJO_REGISTRY/${{ github.repository }}:$tag"
+            echo "copied $tag -> $FORGEJO_REGISTRY/${{ github.repository }}:$tag"
+          done
+
+      - name: Verify the Forgejo registry serves both tags
+        if: env.FORGEJO_PKG_ENABLED == 'true'
+        env:
+          FJ_USER: ${{ secrets.FORGE_PKG_USER }}
+          FJ_TOKEN: ${{ secrets.FORGE_PKG_TOKEN }}
+          VERSION_TAG: ${{ steps.ver.outputs.tag }}
+        # A green skopeo run is not a pullable tag. Ask the registry API for the
+        # manifest digest of every tag -- anonymous, the way a host would pull.
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          reg, repo = os.environ["FORGEJO_REGISTRY"], "thefirstmojo/netspy"
+          basic = base64.b64encode(f'{os.environ["FJ_USER"]}:{os.environ["FJ_TOKEN"]}'.encode()).decode()
+          tok = json.load(urllib.request.urlopen(urllib.request.Request(
+              f"http://{reg}/v2/token?service=container_registry&scope=repository:{repo}:pull",
+              headers={"Authorization": "Basic " + basic}), timeout=30))["token"]
+          hdr = {"Authorization": "Bearer " + tok,
+                 "Accept": "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json"}
+          ok = True
+          for tag in ("beta", os.environ["VERSION_TAG"]):
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(
+                      f"http://{reg}/v2/{repo}/manifests/{tag}", headers=hdr), timeout=30)
+                  print(f"{tag}: HTTP {r.status} digest={r.headers.get('Docker-Content-Digest')}")
+              except urllib.error.HTTPError as e:
+                  print(f"::error::{tag}: HTTP {e.code} - not in the Forgejo registry")
+                  ok = False
+          raise SystemExit(0 if ok else 1)
+          PY
 
       - name: Verify mirror is publicly pullable
         if: env.DOCKERHUB_ENABLED == 'true'

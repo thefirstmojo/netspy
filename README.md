@@ -4,7 +4,7 @@
 
 [![Buy me a coffee](assets/bmc-button.svg)](https://buymeacoffee.com/thefirstmojo)
 
-Real-time monitoring of your servers in one dashboard: **per-interface, per-process and per-container network throughput**, **disk I/O per process**, **CPU/RAM**, and **latency/health** — 1 s sampling, no database, no `.env` file. **One image, two roles, one compose.**
+Real-time monitoring of your servers in one dashboard: **per-interface, per-process and per-container network throughput**, **disk I/O per process**, **CPU/RAM**, and **latency/health** — 1 s sampling, no database, no `.env` file. **One image, two roles, one compose** — plus an optional **desktop tray agent** for Linux machines that never run a container.
 
 ![NetSpy dashboard](docs/screenshot.png)
 *Screenshots show synthetic demo data — no real hosts, IPs or containers.*
@@ -72,6 +72,15 @@ Real-time monitoring of your servers in one dashboard: **per-interface, per-proc
 }
 ```
 
+### 🖥️ Desktop agent (tray, Linux — since v0.7.49)
+- A small **Rust tray client** (`desktop/netspy-tray/`) turns a Linux desktop into a NetSpy host — **no container, no root service, no open port**
+- Sends **the same full data set as the container agent** (1:1 port of `app/agent.py`): interfaces, **network per process** (`ss -tinpe`, socket-inode deltas), connections, **CPU/RAM per process**, **disk I/O per process**, storage fill levels with mount hierarchy, host CPU/RAM — same rate caps, same EMA/decay, so the numbers match a container agent on the same host
+- **Push instead of poll** (`POST /api/ingest`): the desktop only talks *to* the dashboard, so no listener and no firewall rule on the client. A stopped client disappears after ~5 s
+- **Tray menu:** status + last push, CPU/RAM, rx/tx, per-process counters, **permission check** ("are all rights there to send system data") with a fix hint per missing right, **help / troubleshooting**, **Push now**, **restart agent**, **autostart on login**, open dashboard, open config, quit
+- **`--check`** prints all 7 checks (host, process table, storage, network per process, disk I/O per process, token, Docker socket) and exits non-zero if something is missing
+- Root-only counters (`/proc/<pid>/io` and socket owners of other users) are unlocked once with `sudo setcap cap_sys_ptrace,cap_dac_read_search+ep ~/.local/bin/netspy-tray`
+- Build in CI: `.forgejo/workflows/desktop-tray.yml` → artifact `netspy-tray-linux-x86_64` + `SHA256SUMS`. Details: [`desktop/netspy-tray/README.md`](desktop/netspy-tray/README.md)
+
 ![Disk I/O tab](docs/screenshots/disk-tab.png)
 
 > **⚠️ Requirements:** `network_mode: host` (the sampler needs the host's `/proc` and `ss`) and **root** (host PID namespace, `/proc/<pid>` reads, optional Docker socket — there is no non-root mode). Ports are set via `WEB_PORT`/`AGENT_PORT` — with host networking the value *is* the host port.
@@ -122,6 +131,7 @@ into the log.
 |---|---|
 | **Install on Unraid** | It's in the **Unraid Community App Store**: **Apps → NetSpy → Install**. Set `SERVERS` (e.g. `Main=local`) and `AGENT_TOKEN`; everything else has sensible defaults. |
 | **Add an agent** (TrueNAS/Debian/…) | Copy `docker-compose.yml` to that host → set `ROLE: agent`, `SERVERS: ""`, `UPLINK` (e.g. `eth0`), same `AGENT_TOKEN`. On **TrueNAS** also uncomment `security_opt: [apparmor:unconfined]` (minimal relaxation, no `privileged`). Deploy via Portainer stack or `docker compose up -d`. |
+| **Monitor a Linux desktop/laptop** (no container) | Download the tray binary from the CI artifact (`desktop-tray` workflow) or build it with `cargo build --release` in `desktop/netspy-tray/` → put it in `~/.local/bin`, start it once, add `Name-of-that-host=push` to `SERVERS`. Full guide: [`desktop/netspy-tray/README.md`](desktop/netspy-tray/README.md) |
 | **Prefer Docker Hub?** | The image is mirrored to `docker.io/thefirstmojo/netspy` — same manifest as GHCR (`vX.Y`, `beta`, `latest`). Pull from either registry. |
 
 All settings stay editable later under **Docker → NetSpy → edit**. Pin the image tag (`ghcr.io/thefirstmojo/netspy:vX.Y`) for deterministic updates; with `:latest` tick "Pull latest image" when updating.
@@ -133,7 +143,7 @@ All values live directly in `docker-compose.yml` — no `.env` file.
 | Key | Default | Description |
 |---|---|---|
 | `ROLE` | `web` | `web` (UI + sampler) or `agent` (sampler only) |
-| `SERVERS` | `Main=local` (optional) | `Name=local;Name=http://host:8091` — semicolon-separated. **Optional:** if unset or empty, a local server (`Main=local`) is added automatically on first start |
+| `SERVERS` | `Main=local` (optional) | `Name=local;Name=http://host:8091;Name=push` — semicolon-separated. `local` = sample this host, `http://…:8091` = poll another agent, **`push`** = a host that sends instead of being polled (desktop tray client, v0.7.49+). **Optional:** if unset or empty, a local server (`Main=local`) is added automatically on first start |
 | `UPLINK` | auto (default route) | Comma-separated override, e.g. `br0,bond0` |
 | `TZ` | `UTC` | Container timezone, e.g. `Europe/Berlin` (v0.7.35+, `tzdata` ships in the image). Decides when the storage history closes its day and month (local midnight instead of 02:00 with UTC) and the zone of all timestamps. Without `tzdata` the variable would be silently ignored — hence it is part of the image |
 | `WEB_PORT` / `AGENT_PORT` | `8090` / `8091` | Host ports (host networking — the values ARE the external ports) |
@@ -156,15 +166,22 @@ Unraid 10.10.10.10                        TrueNAS 10.10.10.20
 │  :8090 Web UI                │◄───────►│  :8091 /api/metrics      │
 │  :8091 /api/metrics          │  poll   │  /proc + ss (inet_diag)  │
 └──────────────────────────────┘         └─────────────────────────┘
+        ▲ POST /api/ingest
+        │ (push, no listener on the client)
+┌──────────────────────────────┐
+│ netspy-tray (Linux desktop)  │
+│  tray icon + permission check│
+└──────────────────────────────┘
 ```
 
-The **web instance polls every agent once per second**; agents never initiate connections. An unreachable agent is simply marked offline — the rest keeps working.
+The **web instance polls every agent once per second**; agents never initiate connections. An unreachable agent is simply marked offline — the rest keeps working. **Desktop clients are the exception:** they push to `/api/ingest` instead (no listener, no firewall rule) and are dropped from "online" after ~5 s without a push.
 
 ## Security
 
 - **Plain HTTP, one shared token** — `AGENT_TOKEN` (as `X-Agent-Token`) is the only access control and does **not** encrypt anything. **LAN / trusted network only**; don't expose ports 8090/8091 without a VPN or TLS reverse proxy. The token is never written to logs.
 - **Hardened container:** `cap_drop: [ALL]` with only `SYS_PTRACE` added, Docker socket read-only and off by default.
 - **Root is required** — NetSpy reads `/proc` and `ss` of *all* processes (incl. root daemons like smbd): socket attribution, `/proc/<pid>/io`, `/proc/<pid>/stat`. Reading another user's proc files needs root; PUID/PGID 99:100 would silently produce empty lists. There is no non-root mode.
+- **Desktop client without root:** it runs as your user and opens **no port**. Two counters stay incomplete that way (disk I/O and socket owners of *other* users); `netspy-tray --check` names them and the fix is a one-time `setcap cap_sys_ptrace,cap_dac_read_search+ep` on the binary — not a root service.
 
 ### Config volume — make it writable
 
@@ -201,7 +218,14 @@ Backend tests need nothing but Python (no browser, no services):
 
 ```bash
 python3 test_backend_units.py   # API payload, polling, storage history, config, terminal targets
+python3 test_push_units.py      # /api/ingest, push hosts, permission block, 5 s drop-off
 python3 app/agent.py --selftest # parser fixtures (ss / route table)
+```
+
+The tray client has its own Rust tests (parsers, `ss` fixtures, own host):
+
+```bash
+cd desktop/netspy-tray && cargo test --release
 ```
 
 DOM tests render the real `app/static` in Chromium (Playwright) and check the

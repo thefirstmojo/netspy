@@ -5,10 +5,10 @@
      Agent deployments on TrueNAS/Debian use the docker-compose.yml from the repo. -->
 <Container version="2">
   <Name>NetSpy</Name>
-  <Description>Live network + disk monitoring: per-interface, per-process and per-container throughput, disk I/O, CPU/RAM, latency, storage history and SSH terminals.</Description>
-  <Overview>Web dashboard showing real-time network + disk monitoring of Unraid (and other hosts): interface rates, per-process breakdown (incl. SMB sessions per client), per-container traffic, disk I/O per process, CPU/RAM per process, latency/health, storage fill-level history and SSH web terminals. One image, two roles — this template installs the web role; add agents on other hosts (TrueNAS/Debian) via the repo's docker-compose.yml.</Overview>
+  <Description>Live network + disk monitoring: per-interface, per-process and per-container throughput, disk I/O, CPU/RAM, latency, storage history, SSH terminals — plus a Linux desktop tray agent.</Description>
+  <Overview>Web dashboard showing real-time network + disk monitoring of Unraid (and other hosts): interface rates, per-process breakdown (incl. SMB sessions per client), per-container traffic, disk I/O per process, CPU/RAM per process, latency/health, storage fill-level history and SSH web terminals. One image, two roles — this template installs the web role; add agents on other hosts (TrueNAS/Debian) via the repo's docker-compose.yml. Linux desktops can join without a container as tray clients (desktop/netspy-tray): they push the same full data set to the dashboard and open no port.</Overview>
   <Category>Network:Management</Category>
-  <ExtraSearchTerms>network monitor traffic throughput dashboard disk io cpu ram latency settings servers terminal ssh timezone mcp ai api</ExtraSearchTerms>
+  <ExtraSearchTerms>network monitor traffic throughput dashboard disk io cpu ram latency settings servers terminal ssh timezone mcp ai api desktop tray client push linux</ExtraSearchTerms>
   <ReadMe>https://raw.githubusercontent.com/thefirstmojo/netspy/main/README.md</ReadMe>
   <MinVer>6.9</MinVer>
   <MaxVer>7.99</MaxVer>
@@ -34,7 +34,7 @@
        DAC_OVERRIDE: that would bypass ALL file permission checks inside the container. -->
   <ExtraParams>--pid=host --cap-drop=ALL --cap-add=SYS_PTRACE</ExtraParams>
   <Config Name="ROLE" Target="ROLE" Default="web" Mode="rw" Description="Role: web = dashboard + local sampler (this host); agent = collector for another web instance." Type="Variable" Display="always" Required="false" Mask="false"/>
-  <Config Name="SERVERS" Target="SERVERS" Default="Unraid=local" Mode="rw" Description="Servers the dashboard polls, semicolon-separated: Name=local;Name=http://host:8091. 'local' samples this host directly; http://... polls an agent on another host. Once the config volume is mounted and servers.yaml exists there, that file wins over this variable." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="SERVERS" Target="SERVERS" Default="Unraid=local" Mode="rw" Description="Servers the dashboard monitors, semicolon-separated: Name=local;Name=http://host:8091;Name=push. 'local' samples this host directly, http://... polls an agent on another host, push = a host that sends instead of being polled (desktop tray client). Once the config volume is mounted and servers.yaml exists there, that file wins over this variable." Type="Variable" Display="always" Required="false" Mask="false"/>
   <Config Name="UPLINK" Target="UPLINK" Default="" Mode="rw" Description="Optional override of the uplink interfaces (comma-separated, e.g. br0,bond0). Empty = auto-detect via default route (br0 on Unraid)." Type="Variable" Display="always" Required="false" Mask="false"/>
   <Config Name="TZ" Target="TZ" Default="Europe/Berlin" Mode="rw" Description="Timezone inside the container, e.g. Europe/Berlin. It sets the day and month boundary of the storage history (daily/monthly fill level is fixed at local midnight instead of 02:00 with UTC) and all timestamps. Empty = UTC." Type="Variable" Display="always" Required="false" Mask="false"/>
   <Config Name="PORT:8090" Target="WEB_PORT" Default="8090" Mode="rw" Description="Host port of the web UI. Host networking: the value IS the host port." Type="Variable" Display="always" Required="false" Mask="false"/>
