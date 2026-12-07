@@ -31,6 +31,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
           FJ_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Attachment downloads are served by the web layer, which wants a
+          # user token with repo read -- the workflow token is only good for
+          # the API. Falls back to the workflow token when unset.
+          FJ_READ_TOKEN: ${{ secrets.FJ_MIRROR_TOKEN }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
           NAME: ${{ github.event.release.name }}
           BODY: ${{ github.event.release.body }}
@@ -47,6 +51,7 @@ jobs:
           gh = {"Authorization": "token " + os.environ["GH_TOKEN"],
                 "Accept": "application/vnd.github+json"}
           fj = {"Authorization": "token " + os.environ["FJ_TOKEN"]}
+          fj_dl = {"Authorization": "token " + (os.environ.get("FJ_READ_TOKEN") or os.environ["FJ_TOKEN"])}
           gh_api, gh_up, fj_api = os.environ["GH_API"], os.environ["GH_UPLOAD"], os.environ["FJ_API"]
 
 
@@ -99,12 +104,15 @@ jobs:
           by_name = {a["name"]: a["id"] for a in existing} if isinstance(existing, list) else {}
           for a in assets:
               name = a["name"]
+              # Download first: deleting the GitHub asset before the forge copy
+              # arrived leaves the release empty when a download fails.
+              st, blob = call(a["browser_download_url"], fj_dl)
+              if st != 200 or not isinstance(blob, (bytes, bytearray)):
+                  print(f"::warning::could not download {a['browser_download_url']} from the forge (HTTP {st}) - kept the existing GitHub asset")
+                  continue
+              print(f"downloaded {name}: {len(blob)} B from the forge")
               if name in by_name:
                   call(f"{gh_api}/repos/{os.environ['REPO']}/releases/assets/{by_name[name]}", gh, method="DELETE")
-              st, blob = call(a["browser_download_url"], fj)
-              if st != 200 or not isinstance(blob, (bytes, bytearray)):
-                  print(f"::warning::could not download asset {name} from the forge (HTTP {st})")
-                  continue
               st, up = call(f"{gh_up}/repos/{os.environ['REPO']}/releases/{rel_id}/assets?name={name}", gh,
                             method="POST", data=blob, ctype="application/octet-stream")
               print(f"asset {name}: HTTP {st}" + ("" if st in (200, 201) else f" {up!r}"))
