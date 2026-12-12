@@ -132,3 +132,53 @@ pub fn single_instance() -> Option<InstanceLock> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The autostart entry is the one artifact a headless install can get wrong
+    /// silently (a stale `Exec=` line kills the tray at the next login). The
+    /// generator reads `XDG_CONFIG_HOME`, so the whole write/remove cycle is
+    /// testable without a desktop session.
+    #[test]
+    fn autostart_writes_current_exe_then_removes_it() {
+        let dir = std::env::temp_dir().join(format!("netspy-autostart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+        let path = autostart_path();
+        assert_eq!(path, dir.join("autostart").join("netspy-tray.desktop"));
+        assert!(!autostart_enabled());
+
+        let msg = set_autostart(true).expect("write must succeed");
+        assert!(msg.contains("Autostart enabled"), "msg: {msg}");
+        assert!(autostart_enabled());
+
+        let body = fs::read_to_string(&path).expect("entry must exist");
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        assert!(
+            body.contains(&format!("Exec={exe}")),
+            "Exec must point at this binary ({exe}), body:\n{body}"
+        );
+        assert!(
+            body.contains("Reports this desktop's metrics"),
+            "template comment missing, body:\n{body}"
+        );
+        assert!(
+            !body.contains("NoDisplay"),
+            "the legacy NoDisplay line must not come back, body:\n{body}"
+        );
+
+        let msg = set_autostart(false).expect("remove must succeed");
+        assert_eq!(msg, "Autostart disabled");
+        assert!(!path.exists(), "entry must be gone");
+        assert_eq!(
+            set_autostart(false).expect("second remove is not an error"),
+            "Autostart was already off"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

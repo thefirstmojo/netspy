@@ -1,6 +1,6 @@
 [package]
 name = "netspy-tray"
-version = "0.7.49"
+version = "0.7.50"
 edition = "2021"
 description = "NetSpy desktop agent - lives in the tray, pushes host metrics to a NetSpy dashboard"
 license = "MIT"

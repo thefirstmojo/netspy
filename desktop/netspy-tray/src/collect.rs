@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -923,6 +924,12 @@ struct CmdOut {
 }
 
 /// Run a command with a hard timeout (std has none). Kills it on expiry.
+///
+/// The pipes must be drained **while** the child runs: `ss -tinpe` emits >64 KiB
+/// once a few dozen sockets are open, which is more than one pipe buffer, so a
+/// child whose stdout is only read after `wait()` blocks on write and hits the
+/// deadline instead of finishing. Two reader threads keep the buffers empty;
+/// `try_wait()` then only measures the child's real runtime.
 fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Result<CmdOut, String> {
     let mut child = Command::new(cmd)
         .args(args)
@@ -936,27 +943,51 @@ fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Result<CmdOut, String> {
                 format!("{cmd}: {e}")
             }
         })?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
+    let timed_out = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break false,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("{cmd} timed out after {secs}s"));
+                    break true;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(format!("{cmd}: {e}")),
         }
+    };
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if timed_out {
+        return Err(format!("{cmd} timed out after {secs}s"));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     Ok(CmdOut {
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-        code: out.status.code().unwrap_or(-1),
-        status_success: out.status.success(),
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        code: status.code().unwrap_or(-1),
+        status_success: status.success(),
     })
 }
 
@@ -1254,5 +1285,30 @@ mod tests {
     fn unescapes_mount_paths() {
         assert_eq!(unescape("Docker\\040SSD"), "Docker SSD");
         assert_eq!(unescape("/plain"), "/plain");
+    }
+
+    /// Regression: a child that writes more than one pipe buffer (64 KiB) used to
+    /// block forever because stdout was only read after `wait()`, so every
+    /// `ss -tinpe` run with a few dozen sockets "timed out" and the tray fell to
+    /// Warn — invisible in Cinnamon. 70 000 bytes is just past the buffer edge.
+    #[test]
+    fn run_timeout_drains_more_than_one_pipe_buffer() {
+        let started = Instant::now();
+        let out = run_timeout("sh", &["-c", "head -c 70000 /dev/zero"], 3)
+            .expect("70000 bytes must not time out");
+        assert_eq!(out.stdout.len(), 70000);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must finish long before the deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The exact size seen on the Mint (`ss -tinpe` with 71 sockets).
+    #[test]
+    fn run_timeout_handles_the_observed_ss_size() {
+        let out = run_timeout("sh", &["-c", "head -c 83436 /dev/zero"], 3)
+            .expect("83436 bytes must not time out");
+        assert_eq!(out.stdout.len(), 83436);
     }
 }
