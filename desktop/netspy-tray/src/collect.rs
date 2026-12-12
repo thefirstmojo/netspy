@@ -923,6 +923,47 @@ struct CmdOut {
     status_success: bool,
 }
 
+/// Reads a pipe on its own thread and forwards every chunk it gets. Nothing here
+/// waits for end-of-stream, so a pipe held open by a grandchild cannot stall the
+/// caller -- it only means the channel goes quiet.
+fn drain_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pipe = match pipe {
+            Some(p) => p,
+            None => return,
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+/// Takes chunks until the channel stays quiet for `grace`, so a caller that has
+/// already seen the child exit still gets the output that was written so far.
+fn collect_chunks(rx: &std::sync::mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(grace) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 /// Run a command with a hard timeout (std has none). Kills it on expiry.
 ///
 /// The pipes must be drained **while** the child runs: `ss -tinpe` emits >64 KiB
@@ -944,22 +985,12 @@ fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Result<CmdOut, String> {
             }
         })?;
 
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(p) = out_pipe.as_mut() {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(p) = err_pipe.as_mut() {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    // Reader threads drain both pipes while the child runs (see the doc comment)
+    // and hand over *chunks*, not one buffer at the end: if a grandchild keeps the
+    // pipe open, `read_to_end` never returns, and both a `join()` and a single
+    // end-of-stream message would lose everything that already arrived.
+    let out_rx = drain_pipe(child.stdout.take());
+    let err_rx = drain_pipe(child.stderr.take());
 
     let deadline = Instant::now() + Duration::from_secs(secs);
     let timed_out = loop {
@@ -978,8 +1009,9 @@ fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Result<CmdOut, String> {
     };
 
     let status = child.wait().map_err(|e| e.to_string())?;
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let grace = Duration::from_millis(500);
+    let stdout = collect_chunks(&out_rx, grace);
+    let stderr = collect_chunks(&err_rx, grace);
     if timed_out {
         return Err(format!("{cmd} timed out after {secs}s"));
     }
@@ -1310,5 +1342,19 @@ mod tests {
         let out = run_timeout("sh", &["-c", "head -c 83436 /dev/zero"], 3)
             .expect("83436 bytes must not time out");
         assert_eq!(out.stdout.len(), 83436);
+    }
+
+    /// A grandchild that inherits stdout keeps the pipe open after the direct
+    /// child exits. The function must still return promptly -- a `join()` on the
+    /// reader thread would wait for the grandchild (here 30 s), which is the same
+    /// "hang instead of deadline" failure in a different disguise.
+    #[test]
+    fn run_timeout_returns_when_a_grandchild_holds_the_pipe() {
+        let started = Instant::now();
+        let out = run_timeout("sh", &["-c", "sleep 30 & echo done"], 3);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        let out = out.expect("the direct child exited, so this is not a timeout");
+        assert!(out.stdout.contains("done"), "stdout: {:?}", out.stdout);
     }
 }
