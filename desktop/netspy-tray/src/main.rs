@@ -40,6 +40,7 @@ fn main() {
         "--once" => cmd_once(),
         "--push" => cmd_push(),
         "--config" => cmd_config(),
+        "--autostart" => cmd_autostart(&args[1..]),
         "" => {}
         other => {
             eprintln!("unknown option: {other}\n");
@@ -255,6 +256,8 @@ fn help() {
          --once      print the payload that would be pushed\n\
          --push      push once, print the dashboard's answer\n\
          --config    print the config path and content\n\
+         --autostart on|off|status\n\
+                     write or remove the XDG autostart entry (no tray needed)\n\
          --help      this text\n\n\
          config: {}\n\
          docs  : desktop/netspy-tray/README.md",
@@ -339,6 +342,49 @@ fn cmd_push() -> ! {
         res.ms
     );
     std::process::exit(if res.ok { 0 } else { 1 });
+}
+
+fn cmd_autostart(rest: &[String]) -> ! {
+    // Headless repair path: the menu lives in the tray icon, and a passive item
+    // is invisible in Cinnamon — so the fix for a broken autostart entry must be
+    // reachable without a visible icon.
+    let arg = rest.first().map(|s| s.as_str()).unwrap_or("");
+    match arg {
+        "on" => match desktop::set_autostart(true) {
+            Ok(msg) => {
+                println!("{msg}");
+                println!("{}", desktop::autostart_path().display());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
+        "off" => match desktop::set_autostart(false) {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
+        "status" => {
+            let path = desktop::autostart_path();
+            println!(
+                "{}: {}",
+                path.display(),
+                if path.exists() { "enabled" } else { "off" }
+            );
+            std::process::exit(0);
+        }
+        other => {
+            eprintln!("usage: netspy-tray --autostart on|off|status (got: {other})");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn cmd_config() -> ! {

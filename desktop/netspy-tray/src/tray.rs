@@ -172,10 +172,15 @@ impl Tray for NetSpyTray {
     }
 
     fn status(&self) -> SniStatus {
+        // Every variant is spelled out on purpose: a catch-all `_` sent a new
+        // state silently to `Passive`, and Cinnamon hides passive items — the
+        // icon vanished while the tray kept pushing fine. A new variant must
+        // break the build here instead of disappearing in the panel.
         match self.status {
             Status::Ok => SniStatus::Active,
+            Status::Warn => SniStatus::NeedsAttention,
             Status::Error => SniStatus::NeedsAttention,
-            _ => SniStatus::Passive,
+            Status::Starting => SniStatus::Passive,
         }
     }
 

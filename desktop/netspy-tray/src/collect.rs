@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -922,7 +923,54 @@ struct CmdOut {
     status_success: bool,
 }
 
+/// Reads a pipe on its own thread and forwards every chunk it gets. Nothing here
+/// waits for end-of-stream, so a pipe held open by a grandchild cannot stall the
+/// caller -- it only means the channel goes quiet.
+fn drain_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pipe = match pipe {
+            Some(p) => p,
+            None => return,
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+/// Takes chunks until the channel stays quiet for `grace`, so a caller that has
+/// already seen the child exit still gets the output that was written so far.
+fn collect_chunks(rx: &std::sync::mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(grace) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 /// Run a command with a hard timeout (std has none). Kills it on expiry.
+///
+/// The pipes must be drained **while** the child runs: `ss -tinpe` emits >64 KiB
+/// once a few dozen sockets are open, which is more than one pipe buffer, so a
+/// child whose stdout is only read after `wait()` blocks on write and hits the
+/// deadline instead of finishing. Two reader threads keep the buffers empty;
+/// `try_wait()` then only measures the child's real runtime.
 fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Result<CmdOut, String> {
     let mut child = Command::new(cmd)
         .args(args)
@@ -936,27 +984,42 @@ fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Result<CmdOut, String> {
                 format!("{cmd}: {e}")
             }
         })?;
+
+    // Reader threads drain both pipes while the child runs (see the doc comment)
+    // and hand over *chunks*, not one buffer at the end: if a grandchild keeps the
+    // pipe open, `read_to_end` never returns, and both a `join()` and a single
+    // end-of-stream message would lose everything that already arrived.
+    let out_rx = drain_pipe(child.stdout.take());
+    let err_rx = drain_pipe(child.stderr.take());
+
     let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
+    let timed_out = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break false,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("{cmd} timed out after {secs}s"));
+                    break true;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(format!("{cmd}: {e}")),
         }
+    };
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let grace = Duration::from_millis(500);
+    let stdout = collect_chunks(&out_rx, grace);
+    let stderr = collect_chunks(&err_rx, grace);
+    if timed_out {
+        return Err(format!("{cmd} timed out after {secs}s"));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     Ok(CmdOut {
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-        code: out.status.code().unwrap_or(-1),
-        status_success: out.status.success(),
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        code: status.code().unwrap_or(-1),
+        status_success: status.success(),
     })
 }
 
@@ -1254,5 +1317,44 @@ mod tests {
     fn unescapes_mount_paths() {
         assert_eq!(unescape("Docker\\040SSD"), "Docker SSD");
         assert_eq!(unescape("/plain"), "/plain");
+    }
+
+    /// Regression: a child that writes more than one pipe buffer (64 KiB) used to
+    /// block forever because stdout was only read after `wait()`, so every
+    /// `ss -tinpe` run with a few dozen sockets "timed out" and the tray fell to
+    /// Warn — invisible in Cinnamon. 70 000 bytes is just past the buffer edge.
+    #[test]
+    fn run_timeout_drains_more_than_one_pipe_buffer() {
+        let started = Instant::now();
+        let out = run_timeout("sh", &["-c", "head -c 70000 /dev/zero"], 3)
+            .expect("70000 bytes must not time out");
+        assert_eq!(out.stdout.len(), 70000);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must finish long before the deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The exact size seen on the Mint (`ss -tinpe` with 71 sockets).
+    #[test]
+    fn run_timeout_handles_the_observed_ss_size() {
+        let out = run_timeout("sh", &["-c", "head -c 83436 /dev/zero"], 3)
+            .expect("83436 bytes must not time out");
+        assert_eq!(out.stdout.len(), 83436);
+    }
+
+    /// A grandchild that inherits stdout keeps the pipe open after the direct
+    /// child exits. The function must still return promptly -- a `join()` on the
+    /// reader thread would wait for the grandchild (here 30 s), which is the same
+    /// "hang instead of deadline" failure in a different disguise.
+    #[test]
+    fn run_timeout_returns_when_a_grandchild_holds_the_pipe() {
+        let started = Instant::now();
+        let out = run_timeout("sh", &["-c", "sleep 30 & echo done"], 3);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        let out = out.expect("the direct child exited, so this is not a timeout");
+        assert!(out.stdout.contains("done"), "stdout: {:?}", out.stdout);
     }
 }
