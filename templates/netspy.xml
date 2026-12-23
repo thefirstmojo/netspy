@@ -14,8 +14,8 @@
   <MaxVer>7.99</MaxVer>
   <License>MIT</License>
   <Screenshot>https://raw.githubusercontent.com/thefirstmojo/netspy/main/docs/screenshot.png</Screenshot>
-  <Date>2026-12-07</Date>
-  <Changes>v0.7.49: A Linux desktop or laptop can now be monitored without running a container - desktop/netspy-tray is a small tray client (Rust, no GTK) that sends the SAME full data set as the container agent (interfaces, network per process via ss with socket-inode deltas, connections, CPU/RAM per process, disk I/O per process, storage fill levels, host CPU/RAM) and opens no port: it pushes to POST /api/ingest, so no firewall rule is needed on the client and a stopped client disappears from the dashboard after ~5 s. Server side gains a third server type: Name=push in SERVERS. The tray shows status, a permission check that names every missing right and its fix, troubleshooting help, Push now, restart agent and autostart on login; 'netspy-tray --check' prints seven checks and exits non-zero if one is missing. Root-only counters are unlocked once with 'sudo setcap cap_sys_ptrace,cap_dac_read_search+ep ~/.local/bin/netspy-tray' instead of a root service. Fixed: app/web.py missed 'import hmac', so the agent ingest route and the Terminal tab login raised NameError. Every published image tag is now also copied into the forge's own registry, next to GHCR and Docker Hub. </Changes>
+  <Date>2026-12-17</Date>
+  <Changes>v0.7.50: no functional change in the container image - it only reports version 0.7.50. The fix in this release is in the Linux desktop tray client (desktop/netspy-tray): when ss -tinpe wrote more than 64 KiB, the output was read only after the command had exited, the pipe buffer filled up and the tray fell into a warning state whose icon is hidden on Cinnamon; the pipes are now drained while the command runs, and netspy-tray --autostart on|off|status repairs the autostart entry without a tray session.</Changes>
   <Repository>ghcr.io/thefirstmojo/netspy:latest</Repository>
   <Registry>https://github.com/users/thefirstmojo/packages/container/package/netspy</Registry>
   <Support>https://github.com/thefirstmojo/netspy/issues</Support>
